@@ -39,7 +39,7 @@ Changes in Session 12.1 (all additions — nothing removed):
     to CHRONICLE_CALIBRATION_DATASET when the MCP server is unreachable
   - build_mcp_client_pool() / close_mcp_client_pool(): lifespan hooks
   - ChronicleState: LangGraph TypedDict state shared by all 5 agents
-  - build_llm_instances(): utility_llm / frontier_llm ChatGoogleGenerativeAI
+  - build_llm_instances(): utility_llm / frontier_llm ChatOpenAI via OpenRouter
   - Node functions: ingestion_node, pattern_node, timeline_node,
                     brutality_node, synthesis_node
   - build_chronicle_graph(): compiles the LangGraph StateGraph
@@ -49,7 +49,7 @@ Changes in Session 12.1 (all additions — nothing removed):
   - run_session_verification(): REPLACED with 5 S12.1 checks
 
 Previous sessions preserved unchanged:
-  - S11.1: chronicle_infer() [Gemini REST], run_concurrent_analysis(),
+  - S11.1: chronicle_infer() [OpenRouter REST], run_concurrent_analysis(),
     BenchmarkResult, calculate_chronicle_vram_budget()
   - S11.2: CHRONICLE_AGENTS precision/model_size_b/gpu_tier,
     TASK_SURVIVABILITY_MATRIX, task_survivability_matrix()
@@ -73,30 +73,25 @@ from pydantic import BaseModel, Field, ConfigDict
 from dotenv import load_dotenv
 import ssl
 import certifi
-import google.generativeai as genai
 
 # ── Imports (Session 12.1) ────────────────────────────────────────
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage
 from langgraph.graph import StateGraph, END
 
 load_dotenv()
 
-# ── Configuration (Session 11.1 — unchanged) ─────────────────────
-GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
-MODEL = "gemini-2.5-flash"
-GEMINI_REST_URL = (
-    "https://generativelanguage.googleapis.com/v1beta/models/"
-    f"{MODEL}:generateContent"
-)
+# ── Configuration (OpenRouter) ────────────────────────────────────
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "")
+MODEL = os.environ.get("OPENROUTER_MODEL", "openai/gpt-4o-mini")
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+OPENROUTER_CHAT_URL = f"{OPENROUTER_BASE_URL}/chat/completions"
 
-if not GEMINI_API_KEY:
+if not OPENROUTER_API_KEY:
     raise EnvironmentError(
-        "GEMINI_API_KEY environment variable is not set. "
+        "OPENROUTER_API_KEY environment variable is not set. "
         "Export it before running Chronicle."
     )
-
-genai.configure(api_key=GEMINI_API_KEY)
 
 # ── Chronicle Agent Roles (Session 11.3 — EXTENDED) ──────────────
 # Session 11.1: role, tier
@@ -672,7 +667,7 @@ def vllm_config_per_agent() -> dict:
 
     Note: model IDs are placeholders — replace with the actual HuggingFace
     model ID for your chosen AWQ / FP16 model before production deploy.
-    Session 11.3 does not require actual vLLM installation; Gemini API
+    Session 11.3 does not require actual vLLM installation; OpenRouter API
     is still used for inference. These configs are the production target.
     """
     model_ids = {
@@ -1106,17 +1101,22 @@ async def chronicle_infer(
         )
 
     payload = {
-        "contents":         [{"parts": [{"text": agent_prompt}]}],
-        "generationConfig": {"maxOutputTokens": 512, "temperature": 0.7},
+        "model": MODEL,
+        "messages": [{"role": "user", "content": agent_prompt}],
+        "max_tokens": 512,
+        "temperature": 0.7,
     }
 
     try:
         request_start = time.monotonic()
 
         async with session.post(
-            GEMINI_REST_URL,
+            OPENROUTER_CHAT_URL,
             json=payload,
-            params={"key": GEMINI_API_KEY},
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+            },
             timeout=aiohttp.ClientTimeout(total=60),
         ) as response:
             first_token_time = time.monotonic()
@@ -1128,14 +1128,12 @@ async def chronicle_infer(
                 result.error_message = err
                 return result
 
-            candidates = body.get("candidates", [])
-            if not candidates:
-                result.error_message = "No candidates returned"
+            choices = body.get("choices", [])
+            if not choices:
+                result.error_message = body.get("error", {}).get("message", "No choices returned")
                 return result
 
-            text = ""
-            for part in candidates[0].get("content", {}).get("parts", []):
-                text += part.get("text", "")
+            text = choices[0].get("message", {}).get("content", "")
 
             approx_tokens = max(len(text.split()), 1)
             ttft          = first_token_time - request_start
@@ -1258,28 +1256,29 @@ class ChronicleState(TypedDict):
 
 def build_llm_instances() -> tuple:
     """
-    What it does:   Creates two ChatGoogleGenerativeAI instances.
+    What it does:   Creates two ChatOpenAI instances routed through OpenRouter.
                     utility_llm: maps to Chronicle's INT4 utility tier (cheap).
                     frontier_llm: maps to Chronicle's FP16 frontier tier (full quality).
     When called:    Once in build_chronicle_graph().
     Returns:        (utility_llm, frontier_llm) tuple.
     Introduced:     Session 12.1. Permanent.
 
-    Note: Both use Gemini 2.5 Flash in this session — the tier concept
-    (utility vs frontier) is locked in CHRONICLE_AGENTS. A future session
-    replaces this with local vLLM endpoints via LiteLLM routing.
+    Note: Both use the configured OpenRouter model (default:
+    openai/gpt-4o-mini). The tier concept remains locked in CHRONICLE_AGENTS.
     """
-    utility_llm = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash",
-        google_api_key=GEMINI_API_KEY,
+    utility_llm = ChatOpenAI(
+        model=MODEL,
+        api_key=OPENROUTER_API_KEY,
+        base_url=OPENROUTER_BASE_URL,
         temperature=0.3,
-        max_output_tokens=512,
+        max_tokens=512,
     )
-    frontier_llm = ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash",
-        google_api_key=GEMINI_API_KEY,
+    frontier_llm = ChatOpenAI(
+        model=MODEL,
+        api_key=OPENROUTER_API_KEY,
+        base_url=OPENROUTER_BASE_URL,
         temperature=0.7,
-        max_output_tokens=1024,
+        max_tokens=1024,
     )
     return utility_llm, frontier_llm
 
@@ -1323,7 +1322,7 @@ def make_ingestion_node(mcp_pool: "MCPClientPool"):
     return ingestion_node
 
 
-def make_pattern_node(utility_llm: "ChatGoogleGenerativeAI", mcp_pool: "MCPClientPool"):
+def make_pattern_node(utility_llm: "ChatOpenAI", mcp_pool: "MCPClientPool"):
     """
     Factory for pattern_node bound to the utility LLM and MCP pool.
     Session 12.2 update: Pattern Agent now invokes MCP mid-reasoning
@@ -1392,7 +1391,7 @@ def make_pattern_node(utility_llm: "ChatGoogleGenerativeAI", mcp_pool: "MCPClien
     return pattern_node
 
 
-def make_timeline_node(utility_llm: "ChatGoogleGenerativeAI"):
+def make_timeline_node(utility_llm: "ChatOpenAI"):
     """
     Factory for timeline_node bound to the utility LLM.
     Introduced: Session 12.1. Permanent.
@@ -1428,7 +1427,7 @@ def make_timeline_node(utility_llm: "ChatGoogleGenerativeAI"):
     return timeline_node
 
 
-def make_brutality_node(frontier_llm: "ChatGoogleGenerativeAI", mcp_pool: "MCPClientPool"):
+def make_brutality_node(frontier_llm: "ChatOpenAI", mcp_pool: "MCPClientPool"):
     """
     Factory for brutality_node bound to the frontier LLM and MCP pool.
     Session 12.2 update: Brutality Agent fetches live GitHub commits
@@ -1497,7 +1496,7 @@ def make_brutality_node(frontier_llm: "ChatGoogleGenerativeAI", mcp_pool: "MCPCl
     return brutality_node
 
 
-def make_synthesis_node(frontier_llm: "ChatGoogleGenerativeAI"):
+def make_synthesis_node(frontier_llm: "ChatOpenAI"):
     """
     Factory for synthesis_node bound to the frontier LLM.
     Introduced: Session 12.1. Permanent.
@@ -1912,8 +1911,8 @@ async def run_chronicle_analysis(
     WHY this can take 60-90 seconds now:
         Once mcp_servers/ are running, ingestion pulls real HTTP
         responses from 5 processes, and pattern/brutality make a
-        mid-reasoning MCP call on top of their Gemini call. Multiply
-        five sequential Gemini round-trips by real network I/O and a
+        mid-reasoning MCP call on top of their OpenRouter call. Multiply
+        five sequential OpenRouter round-trips by real network I/O and a
         single request can comfortably blow past API Gateway's 29s
         ceiling — which is the whole reason this function exists.
     """

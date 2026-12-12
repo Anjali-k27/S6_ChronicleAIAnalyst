@@ -8,7 +8,7 @@ Changes in Session 12.3 (additions only — nothing removed):
   - POST /analyze/async: returns 202 + job_id in <100ms, schedules
     run_chronicle_analysis() via FastAPI BackgroundTasks. Solves the
     29s API Gateway ceiling now that real MCP servers + 5 sequential
-    Gemini calls make a full analysis take 60-90s.
+    OpenRouter calls make a full analysis take 60-90s.
   - GET /analyze/jobs/{job_id}: polls job_store for live progress —
     active_node moves through all 5 agents, then final_result appears.
   - Idempotency: identical (question, data_sources) within a job's
@@ -242,7 +242,7 @@ async def analyze(request: AnalysisRequest):
                          duration, preventing all other requests from making progress.
 
     WHY graph.ainvoke(): Routes through all 5 LangGraph nodes in sequence.
-                         Replaces S11's direct Gemini REST calls per-agent.
+                         Replaces S11's direct model REST calls per-agent.
                          State flows through ingestion → pattern → timeline →
                          brutality → synthesis.
 
@@ -425,7 +425,7 @@ async def analyze_async(
     Session 12.3: 202 Accepted async analysis submission.
 
     Returns in <100ms regardless of how long the underlying Chronicle
-    analysis takes — real MCP servers + 5 sequential Gemini calls
+    analysis takes — real MCP servers + 5 sequential OpenRouter calls
     (2 of which make a mid-reasoning MCP fetch on top) routinely run
     60-90 seconds, well past most gateway timeouts (AWS API Gateway's
     29s ceiling among them). The client polls GET /analyze/jobs/{job_id}
@@ -440,7 +440,7 @@ async def analyze_async(
         A client that saw a slow ack (or a proxy that timed out on ITS
         OWN 30s budget) may resend the identical question. Without this
         check that spawns a second full LangGraph run — two Ingestion
-        Agents hitting the same 5 MCP servers, two sets of Gemini calls,
+        Agents hitting the same 5 MCP servers, two sets of OpenRouter calls,
         for one logical request.
     """
     if not hasattr(app.state, "graph"):
@@ -572,7 +572,7 @@ async def deployment_config():
         "note": (
             "Model IDs are placeholders. Replace with your AWQ/FP16 "
             "HuggingFace model ID before production deploy. "
-            "Gemini API is used for inference until local vLLM is configured."
+            "OpenRouter GPT-4o mini is used for inference until local vLLM is configured."
         ),
     }
 
